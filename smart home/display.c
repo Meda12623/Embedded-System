@@ -31,7 +31,12 @@ void LCD_Command(unsigned char cmd)
     LCD_RS = 0;
     LCD_Nibble(cmd >> 4);
     LCD_Nibble(cmd & 0x0F);
-    Delay10KTCYx(2);
+
+    /* Clear (0x01) and Return Home (0x02) need ~1.6 ms; others ~40 us */
+    if (cmd == 0x01 || cmd == 0x02)
+        Delay10KTCYx(1);
+    else
+        Delay10TCYx(12);
 }
 
 void LCD_Data(unsigned char dat)
@@ -39,24 +44,27 @@ void LCD_Data(unsigned char dat)
     LCD_RS = 1;
     LCD_Nibble(dat >> 4);
     LCD_Nibble(dat & 0x0F);
-    Delay10KTCYx(2);
+    Delay10TCYx(12);
 }
 
 void LCD_Init(void)
 {
-    TRISD = 0x00;              /* كل PORTD مخرجات */
-    Delay10KTCYx(20);          /* انتظار تشغيل الشاشة */
+    /* Configure only RD0-RD5 as outputs; preserve RD6 (buzzer) & RD7 (LED) */
+    TRISD &= 0xC0;
+    LATD  &= 0xC0;
+
+    Delay10KTCYx(20);          /* wait for LCD power-up */
     LCD_Nibble(0x03);
     Delay10KTCYx(6);
     LCD_Nibble(0x03);
     Delay10TCYx(20);
     LCD_Nibble(0x03);
     Delay10TCYx(20);
-    LCD_Nibble(0x02);          /* وضع 4-bit */
-    LCD_Command(0x28);         /* 4-bit, سطرين, 5x8 */
-    LCD_Command(0x0C);         /* تشغيل العرض بدون كيرسور */
-    LCD_Command(0x01);         /* مسح */
-    LCD_Command(0x06);         /* زيادة تلقائية */
+    LCD_Nibble(0x02);          /* 4-bit mode */
+    LCD_Command(0x28);         /* 4-bit, 2 lines, 5x8 */
+    LCD_Command(0x0C);         /* display ON, cursor OFF */
+    LCD_Command(0x01);         /* clear */
+    LCD_Command(0x06);         /* auto-increment cursor */
 }
 
 void LCD_Clear(void)
@@ -73,7 +81,29 @@ void LCD_SetCursor(unsigned char row, unsigned char col)
 void LCD_Write_Text(char *s)
 {
     while (*s)
-        LCD_Data(*s++);
+        LCD_Data((unsigned char)*s++);
+}
+
+void LCD_Write_RomText(const rom char *s)
+{
+    while (*s)
+        LCD_Data((unsigned char)*s++);
+}
+
+void LCD_Write_Line(unsigned char row, const rom char *s)
+{
+    unsigned char i = 0;
+    LCD_SetCursor(row, 0);
+    while (*s && i < 16)
+    {
+        LCD_Data((unsigned char)*s++);
+        i++;
+    }
+    while (i < 16)
+    {
+        LCD_Data(' ');
+        i++;
+    }
 }
 
 void LCD_Write_Number(unsigned int n)
@@ -82,5 +112,5 @@ void LCD_Write_Number(unsigned int n)
     unsigned char i = 0;
     if (n == 0) { LCD_Data('0'); return; }
     while (n > 0) { buf[i++] = (char)('0' + (n % 10)); n /= 10; }
-    while (i > 0) LCD_Data(buf[--i]);
+    while (i > 0) LCD_Data((unsigned char)buf[--i]);
 }
