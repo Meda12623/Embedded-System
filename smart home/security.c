@@ -2,11 +2,12 @@
  * security.c  
  *
  * Flow:  IDLE -> (digit pressed) -> ENTERING -> '#' ->
- *          correct : GRANTED (servo unlock, auto re-lock after SEC_OPEN_MS)
+ *          correct : GRANTED (servo unlock, welcome then home status,
+ *                    auto re-lock after SEC_OPEN_MS)
  *          wrong   : DENIED  (message) -> ENTERING again
- *          3 wrong : ALARM   (buzzer + LED, keypad ignored) -> IDLE
+ *          3 wrong : ALARM   (buzzer + LED, countdown, keypad ignored) -> IDLE
  *
- * Keys:  0-9 digits,  '#' = enter,  '*' = clear (twice = cancel)
+ * Keys:  '#' (when idle) = show prompt, 0-9 digits,  '#' = enter,  '*' = clear (twice = cancel)
  *
  * Uses : Keypad_GetKey()          (keypad.h  - Amr)
  *        LCD_Clear / LCD_SetCursor / LCD_Data   (display.h - Amr)
@@ -22,6 +23,7 @@
 #include "display.h"
 #include "timer.h"
 #include "devices.h"
+#include "temperature.h"
 
 /* ---- Pins --------------------------------------------------------- */
 #define SERVO_PIN    LATCbits.LATC7
@@ -67,6 +69,9 @@ static unsigned char g_tries     = 0;     /* wrong attempts so far */
 static unsigned char g_door_open = 0;
 static unsigned int  g_t0        = 0;     /* tick stamp of current state */
 static char          g_buf[SEC_PASSWORD_LEN];
+static unsigned char g_overflow  = 0;     /* more digits than the password */
+static unsigned char g_status    = 0;     /* home status already shown     */
+static unsigned char g_secs      = 0;     /* countdown value on the LCD    */
 
 /* ---- Time helpers ------------------------------------------------- */
 static unsigned int Sec_Now(void)
@@ -138,8 +143,47 @@ static void Sec_Line(unsigned char row, const rom char *s)
 
 static void Sec_ShowPrompt(void)
 {
-    Sec_Line(0, "Password: (#=OK)");
+    Sec_Line(0, "Enter Password  ");
     Sec_Line(1, "                ");
+}
+
+/* Room temperature and device status, shown after access is granted */
+static void Sec_ShowStatus(void)
+{
+    unsigned int temp;
+
+    temp = (unsigned int)Temperature_ReadC();
+
+    Sec_Line(0, "Temp: ");
+    LCD_Write_Number(temp);
+    Sec_Print(" C      ");
+
+    Sec_Line(1, "D1:");
+    Sec_Print(Device1_GetStatus() ? "ON " : "OFF");
+    Sec_Print("  D2:");
+    Sec_Print(Device2_GetStatus() ? "ON " : "OFF");
+    Sec_Print("  ");
+}
+
+/* Lockout countdown on row 1, redrawn only when the second changes */
+static void Sec_ShowCountdown(void)
+{
+    unsigned int  passed;
+    unsigned char secs;
+
+    passed = (unsigned int)(Sec_Now() - g_t0);
+    if (passed >= LOCKOUT_TICKS)
+        return;
+
+    secs = (unsigned char)(((unsigned long)(LOCKOUT_TICKS - passed)
+                            * SEC_TICK_MS + 999UL) / 1000UL);
+    if (secs == g_secs)
+        return;
+    g_secs = secs;
+
+    Sec_Line(1, "Locked: ");
+    LCD_Write_Number(secs);
+    Sec_Print(" s     ");
 }
 
 /* ---- State changes ------------------------------------------------ */
@@ -154,6 +198,7 @@ static void Sec_StartEntry(void)
 {
     g_state = SEC_ENTERING;
     g_len = 0;
+    g_overflow = 0;
     Sec_ShowPrompt();
     g_t0 = Sec_Now();
 }
@@ -163,15 +208,19 @@ static void Sec_StartAlarm(void)
     g_state = SEC_ALARM;
     SEC_BUZZER = 1;
     SEC_LED = 1;
-    Sec_Line(0, "!!! ALARM !!!   ");
-    Sec_Line(1, "System Locked   ");
+    Sec_Line(0, "Access Denied   ");
     g_t0 = Sec_Now();
+    g_secs = 0;
+    Sec_ShowCountdown();
 }
 
 static void Sec_Submit(void)
 {
     unsigned char i;
     unsigned char match = 1;
+
+    if (g_overflow || g_len != SEC_PASSWORD_LEN)
+        match = 0;
 
     for (i = 0; i < SEC_PASSWORD_LEN; i++)
     {
@@ -185,10 +234,11 @@ static void Sec_Submit(void)
     {
         g_tries = 0;
         Sec_Line(0, "Access Granted  ");
-        Sec_Line(1, "Door Unlocked   ");
+        Sec_Line(1, "Welcome         ");
         Servo_Unlock();
         g_door_open = 1;
         g_state = SEC_GRANTED;
+        g_status = 0;
         g_t0 = Sec_Now();        /* open time counts after the move */
     }
     else
@@ -200,7 +250,7 @@ static void Sec_Submit(void)
         }
         else
         {
-            Sec_Line(0, "Wrong Password  ");
+            Sec_Line(0, "Access Denied   ");
             LCD_SetCursor(1, 0);
             Sec_Print("Tries left: ");
             LCD_Data((unsigned char)('0' + (SEC_MAX_ATTEMPTS - g_tries)));
@@ -243,10 +293,19 @@ void Security_Update(void)
             g_state = SEC_IDLE;
             g_len = 0;
         }
+        if (g_state == SEC_GRANTED && Sec_Elapsed(g_t0, OPEN_TICKS))
+        {
+            Servo_Lock();            /* still re-lock on time */
+            g_door_open = 0;
+            g_state = SEC_IDLE;      /* LCD keeps the emergency message */
+        }
         return;
     }
 
     key = Keypad_GetKey();       /* always read, so keys never pile up */
+
+    if (g_state != SEC_IDLE)
+        (void)Keypad_PopMenuKey();   /* A-D do nothing while busy */
 
     switch (g_state)
     {
@@ -258,6 +317,10 @@ void Security_Update(void)
             LCD_SetCursor(1, 0);
             LCD_Data('*');
             g_len = 1;
+        }
+        else if (key == '#')
+        {
+            Sec_StartEntry();            /* show the prompt before typing */
         }
         break;
 
@@ -271,6 +334,10 @@ void Security_Update(void)
                 LCD_Data('*');
                 g_len++;
             }
+            else
+            {
+                g_overflow = 1;          /* extra digit = wrong password */
+            }
             g_t0 = Sec_Now();
         }
         else if (key == '*')
@@ -282,14 +349,15 @@ void Security_Update(void)
             else
             {
                 g_len = 0;
+                g_overflow = 0;
                 Sec_Line(1, "                ");
                 g_t0 = Sec_Now();
             }
         }
         else if (key == '#')
         {
-            if (g_len == SEC_PASSWORD_LEN)
-                Sec_Submit();
+            if (g_len > 0)
+                Sec_Submit();            /* too short also = denied */
             else
                 g_t0 = Sec_Now();
         }
@@ -305,6 +373,11 @@ void Security_Update(void)
             Servo_Lock();
             g_door_open = 0;
             Sec_ToIdle();
+        }
+        else if (!g_status && Sec_Elapsed(g_t0, MSG_TICKS))
+        {
+            Sec_ShowStatus();
+            g_status = 1;
         }
         break;
 
@@ -322,6 +395,10 @@ void Security_Update(void)
             SEC_LED = 0;
             g_tries = 0;
             Sec_ToIdle();
+        }
+        else
+        {
+            Sec_ShowCountdown();
         }
         break;
 
