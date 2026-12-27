@@ -7,7 +7,8 @@ void Temperature_Init(void)
 {
     TRISAbits.TRISA0 = 1;   /* RA0 كمدخل */
     ADCON0 = 0x01;          /* تشغيل الـ ADC، القناة 0 */
-    ADCON1 = 0x8E;          /* ADFM=1 (يمين)، AN0 تناظري، VDD/VSS مرجع */
+    ADCON1 = 0x8E; 
+	ADCON2 = 0xAA;         /* ADFM=1 (يمين)، AN0 تناظري، VDD/VSS مرجع */
 }
 
 unsigned int Temperature_ReadADC(void)
